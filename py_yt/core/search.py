@@ -2,6 +2,7 @@ import json
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import unquote, urlencode
 
 import aiohttp
 
@@ -11,6 +12,7 @@ from py_yt.core.constants import (
     playlistElementKey,
     richItemKey,
     shelfElementKey,
+    userAgent,
     videoElementKey,
 )
 from py_yt.core.requests import RequestCore
@@ -76,7 +78,11 @@ class SearchCore(RequestCore, RequestHandler, ComponentHandler):
         if is_video_id_or_url and target_video_id:
             q = target_video_id
 
-        params = self.searchPreferences if (self.searchPreferences and not is_video_id_or_url) else None
+        params = (
+            unquote(self.searchPreferences)
+            if self.searchPreferences and not is_video_id_or_url
+            else None
+        )
 
         self.url = self._build_url("search")
         self.data = self._build_payload(
@@ -116,15 +122,30 @@ class SearchCore(RequestCore, RequestHandler, ComponentHandler):
         return None
 
     async def next(self) -> Dict[str, Any]:
+        is_continuation = self.continuationKey is not None
         self.response = None
         self.responseSource = None
         self.resultComponents = []
 
         target_video_id = self._extract_video_id(self.query)
 
-        await self._make_request()
-        self._parse_source()
-        self._get_components(*self.searchMode)
+        primary_error: Optional[Exception] = None
+        try:
+            await self._make_request()
+            self._parse_source()
+            self._get_components(*self.searchMode)
+        except Exception as exc:
+            primary_error = exc
+            logger.debug("Primary search failed for %r: %s", self.query, exc)
+
+        if primary_error is not None and (is_continuation or target_video_id):
+            raise primary_error
+
+        if not self.resultComponents and not target_video_id and not is_continuation:
+            self.continuationKey = None
+            await self._fallback_search()
+            if not self.resultComponents and primary_error is not None:
+                raise primary_error
 
         if target_video_id:
             match_idx = None
@@ -164,15 +185,118 @@ class SearchCore(RequestCore, RequestHandler, ComponentHandler):
                     finally:
                         self.query = original_query
 
-        if not self.resultComponents and not target_video_id and not self.continuationKey:
-            await self._fallback_search()
-
         return {
             "result": self.resultComponents,
         }
 
+    async def _search_results_page(self) -> bool:
+        """Use YouTube's search page and its current WEB configuration as a fallback."""
+        page_preferences = unquote(self.searchPreferences) if self.searchPreferences else None
+        if self.searchMode == (True, False, False):
+            # YouTube can return an empty video-filtered page for queries that
+            # have playable videos on the unfiltered page.
+            page_preferences = None
+        query_params = {"search_query": self.query}
+        if page_preferences:
+            query_params["sp"] = page_preferences
+        page_url = f"https://www.youtube.com/results?{urlencode(query_params)}"
+        session = await get_session()
+        timeout = aiohttp.ClientTimeout(total=self.timeout)
+        headers = {
+            "User-Agent": userAgent,
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": f"{self.language},en;q=0.9",
+        }
+        async with session.get(
+            page_url, headers=headers, proxy=self.proxy_url, timeout=timeout
+        ) as response:
+            response.raise_for_status()
+            chunks = []
+            page_size = 0
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                page_size += len(chunk)
+                if page_size > 5 * 1024 * 1024:
+                    raise ValueError("YouTube search page exceeded 5 MiB")
+                chunks.append(chunk)
+        page_bytes = b"".join(chunks)
+        page = page_bytes.decode("utf-8", errors="replace")
+
+        decoder = json.JSONDecoder()
+        for marker in (
+            r"var\s+ytInitialData\s*=\s*",
+            r"window\[\s*['\"]ytInitialData['\"]\s*\]\s*=\s*",
+        ):
+            match = re.search(marker, page)
+            if match:
+                try:
+                    data, _ = decoder.raw_decode(page[match.end():].lstrip())
+                except json.JSONDecodeError:
+                    continue
+                self.response = data
+                self.responseSource = None
+                self._parse_source()
+                self._get_components(*self.searchMode)
+                if self.resultComponents:
+                    return True
+
+        self.continuationKey = None
+
+        config = {}
+        for key in ("INNERTUBE_API_KEY", "INNERTUBE_CLIENT_VERSION", "VISITOR_DATA"):
+            match = re.search(r'"' + key + r'"\s*:\s*"([^"\\]+)"', page)
+            if match:
+                config[key] = match.group(1)
+        if not config.get("INNERTUBE_API_KEY") or not config.get(
+            "INNERTUBE_CLIENT_VERSION"
+        ):
+            return False
+
+        payload = self._build_payload(
+            language=self.language,
+            region=self.region,
+            client_version=config["INNERTUBE_CLIENT_VERSION"],
+            query=self.query,
+            params=page_preferences,
+        )
+        client = payload["context"]["client"]
+        client["originalUrl"] = page_url
+        client["platform"] = "DESKTOP"
+        if config.get("VISITOR_DATA"):
+            client["visitorData"] = config["VISITOR_DATA"]
+        api_headers = {
+            **headers,
+            "Content-Type": "application/json",
+            "Origin": "https://www.youtube.com",
+            "Referer": page_url,
+            "X-YouTube-Client-Name": "1",
+            "X-YouTube-Client-Version": config["INNERTUBE_CLIENT_VERSION"],
+        }
+        if config.get("VISITOR_DATA"):
+            api_headers["X-Goog-Visitor-Id"] = config["VISITOR_DATA"]
+        api_url = self._build_url("search", {"key": config["INNERTUBE_API_KEY"]})
+        async with session.post(
+            api_url,
+            headers=api_headers,
+            json=payload,
+            proxy=self.proxy_url,
+            timeout=timeout,
+        ) as response:
+            response.raise_for_status()
+            self.response = await response.json()
+        self.responseSource = None
+        self._parse_source()
+        self._get_components(*self.searchMode)
+        return bool(self.resultComponents)
+
     async def _fallback_search(self) -> None:
         """Attempts to recover search results when YouTube blocks or returns empty results for a query."""
+        try:
+            if await self._search_results_page():
+                logger.debug("Search page fallback succeeded for %r", self.query)
+                return
+        except Exception as e:
+            logger.debug("Search page fallback failed for %r: %s", self.query, e)
+
         try:
             self._get_request_body()
             request = await self.post_request(client_profiles=["WEB_REMIX"], exc_info=False)
@@ -247,11 +371,7 @@ class SearchCore(RequestCore, RequestHandler, ComponentHandler):
                 continue
             if videoElementKey in element and find_videos:
                 videoComponent = self._get_video_component(element)
-                if (
-                    not self.with_live
-                    and videoComponent["duration"] is None
-                    and videoComponent["publishedTime"] is None
-                ):
+                if not self.with_live and videoComponent["duration"] is None:
                     continue
                 self.resultComponents.append(videoComponent)
             if channelElementKey in element and find_channels:
@@ -272,11 +392,7 @@ class SearchCore(RequestCore, RequestHandler, ComponentHandler):
                                 shelfElement,
                                 shelf_title=shelfComp.get("title"),
                             )
-                            if (
-                                not self.with_live
-                                and videoComponent["duration"] is None
-                                and videoComponent["publishedTime"] is None
-                            ):
+                            if not self.with_live and videoComponent["duration"] is None:
                                 continue
                             self.resultComponents.append(videoComponent)
             if richItemKey in element and find_videos:
@@ -286,11 +402,7 @@ class SearchCore(RequestCore, RequestHandler, ComponentHandler):
                     and videoElementKey in richItemElement
                 ):
                     videoComponent = self._get_video_component(richItemElement)
-                    if (
-                        not self.with_live
-                        and videoComponent["duration"] is None
-                        and videoComponent["publishedTime"] is None
-                    ):
+                    if not self.with_live and videoComponent["duration"] is None:
                         continue
                     self.resultComponents.append(videoComponent)
             if (
@@ -305,7 +417,9 @@ class SearchCore(RequestCore, RequestHandler, ComponentHandler):
                 and find_videos
             ):
                 musicComponent = self._get_music_video_component(element)
-                if musicComponent:
+                if musicComponent and (
+                    self.with_live or musicComponent["duration"] is not None
+                ):
                     self.resultComponents.append(musicComponent)
             if len(self.resultComponents) >= self.limit:
                 break
