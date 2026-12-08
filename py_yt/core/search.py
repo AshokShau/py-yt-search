@@ -138,7 +138,7 @@ class SearchCore(RequestCore, RequestHandler, ComponentHandler):
             primary_error = exc
             logger.debug("Primary search failed for %r: %s", self.query, exc)
 
-        if primary_error is not None and (is_continuation or target_video_id):
+        if primary_error is not None and is_continuation:
             raise primary_error
 
         if not self.resultComponents and not target_video_id and not is_continuation:
@@ -147,47 +147,76 @@ class SearchCore(RequestCore, RequestHandler, ComponentHandler):
             if not self.resultComponents and primary_error is not None:
                 raise primary_error
 
-        if target_video_id:
-            match_idx = None
-            for idx, component in enumerate(self.resultComponents):
-                if isinstance(component, dict) and component.get("id") == target_video_id:
-                    match_idx = idx
-                    break
-
-            if match_idx is not None:
-                if match_idx > 0:
-                    matched_comp = self.resultComponents.pop(match_idx)
-                    self.resultComponents.insert(0, matched_comp)
-            else:
-                oembed_title = await self._get_oembed_title(target_video_id)
-                if oembed_title:
-                    original_query = self.query
-                    self.query = oembed_title
-                    self.continuationKey = None
-                    self.response = None
-                    self.responseSource = None
-                    self.resultComponents = []
-
-                    try:
-                        await self._make_request()
-                        self._parse_source()
-                        self._get_components(*self.searchMode)
-
-                        new_match_idx = None
-                        for idx, component in enumerate(self.resultComponents):
-                            if isinstance(component, dict) and component.get("id") == target_video_id:
-                                new_match_idx = idx
-                                break
-
-                        if new_match_idx is not None and new_match_idx > 0:
-                            matched_comp = self.resultComponents.pop(new_match_idx)
-                            self.resultComponents.insert(0, matched_comp)
-                    finally:
-                        self.query = original_query
+        if target_video_id and self.searchMode[0]:
+            match = next(
+                (item for item in self.resultComponents if item.get("id") == target_video_id),
+                None,
+            )
+            if match is None:
+                match = await self._search_video_url(target_video_id)
+            self.resultComponents = [match] if match is not None else []
+            if match is None and primary_error is not None:
+                raise primary_error
 
         return {
             "result": self.resultComponents,
         }
+
+    async def _search_video_url(self, video_id: str) -> Optional[Dict[str, Any]]:
+        original_query, original_limit = self.query, self.limit
+        original_preferences = self.searchPreferences
+        self.query = f"https://youtu.be/{video_id}"
+        self.limit = max(self.limit, 20)
+        self.searchPreferences = ""
+        self.continuationKey = None
+        try:
+            try:
+                await self._search_results_page()
+            except Exception as exc:
+                logger.debug("URL search page failed for %s: %s", video_id, exc)
+            match = next(
+                (item for item in self.resultComponents if item.get("id") == video_id),
+                None,
+            )
+            if match is not None:
+                return match
+
+            title = await self._get_oembed_title(video_id)
+            if not title:
+                return None
+            self.query = title
+            self.response = None
+            self.responseSource = None
+            self.resultComponents = []
+            self.continuationKey = None
+            try:
+                await self._search_results_page()
+            except Exception as exc:
+                logger.debug("URL title page failed for %s: %s", video_id, exc)
+            match = next(
+                (item for item in self.resultComponents if item.get("id") == video_id),
+                None,
+            )
+            if match is not None:
+                return match
+
+            self.resultComponents = []
+            self.continuationKey = None
+            try:
+                await self._make_request()
+                self._parse_source()
+                self._get_components(*self.searchMode)
+            except Exception as exc:
+                logger.debug("URL title API search failed for %s: %s", video_id, exc)
+            return next(
+                (item for item in self.resultComponents if item.get("id") == video_id),
+                None,
+            )
+        finally:
+            self.query = original_query
+            self.limit = original_limit
+            self.searchPreferences = original_preferences
+            self.continuationKey = None
 
     async def _search_results_page(self) -> bool:
         """Use YouTube's search page and its current WEB configuration as a fallback."""
