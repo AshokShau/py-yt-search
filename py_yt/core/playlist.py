@@ -33,6 +33,7 @@ class PlaylistCore(RequestCore):
         self.resultMode: int = result_mode
         self.timeout: float = timeout
         self.url: str = playlist_link
+        self._is_mix: bool = False
 
     def post_processing(self) -> None:
         self._parse_source()
@@ -77,7 +78,8 @@ class PlaylistCore(RequestCore):
         match = re.search(r"(?<=list=)([a-zA-Z0-9+/=_-]+)", clean_url)
         _id = match.group() if match else clean_url
 
-        if _id.startswith("RD"):
+        self._is_mix = _id.startswith("RD")
+        if self._is_mix:
             # YouTube Mix Playlist
             video_id_match = re.search(r"(?<=v=)([a-zA-Z0-9_-]+)", clean_url)
             video_id = video_id_match.group() if video_id_match else None
@@ -97,7 +99,8 @@ class PlaylistCore(RequestCore):
 
     async def _make_request(self) -> int:
         self.prepare_first_request()
-        request = await self.post_request()
+        mix_profiles = ["WEB", "MWEB", "ANDROID_VR"] if self._is_mix else None
+        request = await self.post_request(client_profiles=mix_profiles)
         if request is None:
             raise Exception("ERROR: Could not make request.")
         self.response = await request.text()
@@ -458,9 +461,15 @@ class PlaylistCore(RequestCore):
             isinstance(self.responseSource, dict) and "contents" in self.responseSource
         ):
             # YouTube Mix Playlist (next endpoint)
-            playlist = self.responseSource["contents"]["twoColumnWatchNextResults"][
-                "playlist"
-            ]["playlist"]
+            playlist = self._get_value(
+                self.responseSource,
+                ["contents", "twoColumnWatchNextResults", "playlist", "playlist"],
+            ) or self._get_value(
+                self.responseSource,
+                ["contents", "singleColumnWatchNextResults", "playlist", "playlist"],
+            )
+            if not isinstance(playlist, dict):
+                raise ValueError("YouTube Mix response does not contain a playlist")
             videorenderer = playlist.get("contents", [])
             videos = []
             for video in videorenderer:
